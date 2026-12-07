@@ -54,6 +54,11 @@ SYNC_INTERVAL = int(_optional("SYNC_INTERVAL", "60"))
 MANAGED_COMMENT = _optional("MANAGED_COMMENT", "managed-by-unifi-sync")
 CLIENT_MAX_AGE_HOURS = int(_optional("CLIENT_MAX_AGE_HOURS", "48"))
 
+HOSTNAME_SOURCE = _optional("HOSTNAME_SOURCE", "alias").lower()
+if HOSTNAME_SOURCE not in ("alias", "hostname"):
+    print(f"ERROR: HOSTNAME_SOURCE must be 'alias' or 'hostname' (got {HOSTNAME_SOURCE!r}).", file=sys.stderr)
+    sys.exit(1)
+
 LOG_LEVEL = _optional("LOG_LEVEL", "INFO").upper()
 if LOG_LEVEL not in ("DEBUG", "INFO", "WARNING", "ERROR"):
     print(f"ERROR: LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR (got {LOG_LEVEL!r}).", file=sys.stderr)

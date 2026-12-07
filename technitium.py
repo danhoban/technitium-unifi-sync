@@ -11,9 +11,6 @@ class TechnitiumClient:
     def __init__(self) -> None:
         self._session = requests.Session()
         self._session.headers["Authorization"] = f"Bearer {config.TECHNITIUM_TOKEN}"
-        # Names we've already warned about clashing with an unmanaged record, so
-        # the same clash isn't reported again every cycle.
-        self._warned_conflicts: set[str] = set()
 
     def _get(self, path: str, params: dict | None = None) -> dict:
         url = f"{config.TECHNITIUM_HOST}/{path}"
@@ -85,15 +82,8 @@ class TechnitiumClient:
         except RuntimeError as e:
             err = str(e).lower()
             if "record already exists" in err:
-                if domain not in self._warned_conflicts:
-                    self._warned_conflicts.add(domain)
-                    logger.warning(
-                        "%s -> %s already exists as an unmanaged record; leaving it alone "
-                        "(won't warn again for this name)",
-                        domain, ip,
-                    )
-                else:
-                    logger.debug("Skipping %s -> %s: unmanaged record already exists", domain, ip)
+                # Reported (once, grouped per zone) by the caller.
+                logger.debug("Skipping %s -> %s: unmanaged record already exists", domain, ip)
                 return "conflict"
             if "no reverse zone" in err:
                 self._add_a_record(domain, zone, ip, ptr=False)
