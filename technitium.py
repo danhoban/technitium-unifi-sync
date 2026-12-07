@@ -11,6 +11,9 @@ class TechnitiumClient:
     def __init__(self) -> None:
         self._session = requests.Session()
         self._session.headers["Authorization"] = f"Bearer {config.TECHNITIUM_TOKEN}"
+        # Names we've already warned about clashing with an unmanaged record, so
+        # the same clash isn't reported again every cycle.
+        self._warned_conflicts: set[str] = set()
 
     def _get(self, path: str, params: dict | None = None) -> dict:
         url = f"{config.TECHNITIUM_HOST}/{path}"
@@ -68,24 +71,34 @@ class TechnitiumClient:
             },
         )
 
-    def add_record(self, hostname: str, zone: str, ip: str) -> None:
+    def add_record(self, hostname: str, zone: str, ip: str) -> str:
+        """Add a managed A record (with PTR where possible).
+
+        Returns "added", "added-no-ptr" (no reverse zone exists), or "conflict"
+        (an unmanaged record already exists, so it was left alone). Logging of
+        successful changes is left to the caller.
+        """
         domain = f"{hostname}.{zone}"
         try:
             self._add_a_record(domain, zone, ip, ptr=True)
+            return "added"
         except RuntimeError as e:
             err = str(e).lower()
             if "record already exists" in err:
-                logger.info(
-                    "Skipping %s -> %s: record already exists in zone '%s' (manually created, leaving it alone)",
-                    domain, ip, zone,
-                )
-                return
+                if domain not in self._warned_conflicts:
+                    self._warned_conflicts.add(domain)
+                    logger.warning(
+                        "%s -> %s already exists as an unmanaged record; leaving it alone "
+                        "(won't warn again for this name)",
+                        domain, ip,
+                    )
+                else:
+                    logger.debug("Skipping %s -> %s: unmanaged record already exists", domain, ip)
+                return "conflict"
             if "no reverse zone" in err:
-                logger.info("Adding %s -> %s without PTR: no reverse zone exists for %s", domain, ip, ip)
                 self._add_a_record(domain, zone, ip, ptr=False)
-            else:
-                raise
-        logger.info("Added A record: %s -> %s", domain, ip)
+                return "added-no-ptr"
+            raise
 
     def delete_record(self, hostname: str, zone: str, ip: str) -> None:
         domain = f"{hostname}.{zone}"
@@ -102,4 +115,3 @@ class TechnitiumClient:
                 )
             else:
                 raise
-        logger.info("Deleted A record: %s -> %s", domain, ip)
