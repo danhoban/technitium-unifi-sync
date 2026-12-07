@@ -28,6 +28,7 @@ def _sanitise_hostname(raw: str) -> str | None:
 
 class UnifiClient:
     _PAGE_SIZE = 200
+    _MAX_PAGES = 100  # hard stop so a misbehaving endpoint can never loop forever
 
     def __init__(self) -> None:
         self._session = requests.Session()
@@ -62,22 +63,74 @@ class UnifiClient:
         self._authenticated = True
         logger.debug("Authenticated with UniFi controller via username/password")
 
-    def _get(self, path: str, paginate: bool = False) -> list[dict]:
+    def _reset_auth(self) -> None:
+        self._authenticated = False
+        self._session.cookies.clear()
+        self._session.headers.pop("X-CSRF-Token", None)
+
+    def _request_page(self, path: str, params: dict | None) -> list[dict]:
         self._ensure_auth()
+        url = f"{self._base}/{path}"
+        resp = self._session.get(url, params=params, timeout=15)
+
+        # Session cookies expire; with username/password auth, log in again and retry once.
+        if resp.status_code in (401, 403) and not config.UNIFI_API_KEY:
+            logger.debug("UniFi session rejected (HTTP %d) — re-authenticating", resp.status_code)
+            self._reset_auth()
+            self._ensure_auth()
+            resp = self._session.get(url, params=params, timeout=15)
+
+        resp.raise_for_status()
+
+        # UniFi OS may rotate the CSRF token on any response.
+        if updated := resp.headers.get("X-Updated-CSRF-Token"):
+            self._session.headers["X-CSRF-Token"] = updated
+
+        data = resp.json()
+        if data.get("meta", {}).get("rc") != "ok":
+            raise RuntimeError(f"UniFi API error on {path}: {data}")
+        return data["data"]
+
+    def _get(self, path: str, paginate: bool = False) -> list[dict]:
+        if not paginate:
+            return self._request_page(path, None)
+
         results: list[dict] = []
-        while True:
-            params = {"_limit": self._PAGE_SIZE, "_start": len(results)} if paginate else None
-            resp = self._session.get(f"{self._base}/{path}", params=params, timeout=15)
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("meta", {}).get("rc") != "ok":
-                raise RuntimeError(f"UniFi API error on {path}: {data}")
-            page = data["data"]
-            results.extend(page)
-            if not paginate or len(page) < self._PAGE_SIZE:
+        seen: set[str] = set()
+        start = 0
+        for _ in range(self._MAX_PAGES):
+            page = self._request_page(path, {"_limit": self._PAGE_SIZE, "_start": start})
+
+            # A page larger than requested means the endpoint ignored _limit and
+            # returned everything in one go.
+            if len(page) > self._PAGE_SIZE:
+                results = page
                 break
-        if paginate:
-            logger.debug("Fetched %d items from %s", len(results), path)
+
+            # Guard against endpoints that ignore _start and keep returning the
+            # same page: stop as soon as a page brings nothing new.
+            new_items = []
+            for item in page:
+                key = item.get("_id") or item.get("mac")
+                if key is not None:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                new_items.append(item)
+            if not new_items:
+                break
+
+            results.extend(new_items)
+            start += len(page)
+            if len(page) < self._PAGE_SIZE:
+                break
+        else:
+            logger.warning(
+                "Stopped paging %s after %d pages (%d items); results may be incomplete",
+                path, self._MAX_PAGES, len(results),
+            )
+
+        logger.debug("Fetched %d items from %s", len(results), path)
         return results
 
     def get_clients(self) -> list[ClientRecord]:

@@ -95,6 +95,7 @@ The Technitium API token is sent as a Bearer token over HTTP by default (port 53
 | `SYNC_INTERVAL` | No | `60` | Seconds between sync runs |
 | `CLIENT_MAX_AGE_HOURS` | No | `48` | Ignore clients not seen within this window; `0` disables the filter |
 | `MANAGED_COMMENT` | No | `managed-by-unifi-sync` | Tag written to DNS record comments |
+| `LOG_LEVEL` | No | `INFO` | `INFO`: one summary line per cycle plus changes and errors. `DEBUG`: per-client skip reasons and full tracebacks |
 
 ## Architecture
 
@@ -107,6 +108,6 @@ Four modules, no database:
 
 ## Important Notes
 
-PTR records are created automatically when a matching reverse zone exists in Technitium (e.g. `1.168.192.in-addr.arpa`). If no reverse zone exists, the A record is still created and a log message explains the skip — no error is raised.
+PTR records are created automatically when a matching reverse zone exists in Technitium (e.g. `1.168.192.in-addr.arpa`). If no reverse zone exists, the A record is still created and its `Added` log line is marked `(no PTR: no reverse zone)` — no error is raised.
 
 The application is designed for trusted local networks only.
