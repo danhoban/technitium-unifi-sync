@@ -4,7 +4,7 @@ A self-hosted daemon that keeps Technitium DNS records in sync with devices on a
 
 ## Core Capabilities
 
-The daemon maps UniFi network names to Technitium DNS zones, so devices on different VLANs are registered under separate domains (e.g. `lan.local`, `iot.local`). It tags every record it creates using Technitium's `comments` field, ensuring it never touches records created by hand. Hostnames are sanitised to be DNS-safe before registration.
+The daemon maps UniFi network names to Technitium DNS zones, so devices on different VLANs are registered under separate domains (e.g. `lan.local`, `iot.local`). It tags every record it creates using Technitium's `comments` field, ensuring it never touches records created by hand. Each device is named from its UniFi alias (falling back to the hostname it reports), cut to the first label if it's a full domain name, and sanitised to be DNS-safe. If two devices in the same zone end up with the same name, the connected or most recently seen one wins and a warning names the others.
 
 Only clients seen within a configurable window (default 48 hours) are registered — currently active clients always pass regardless of age. Network resolution uses a three-step fallback: live network name from the active client list, then `network_id` mapping from the network config, then subnet CIDR match against the IP address. This handles the common case where UniFi doesn't populate `network_id` on offline client profiles.
 
@@ -95,7 +95,8 @@ The Technitium API token is sent as a Bearer token over HTTP by default (port 53
 | `SYNC_INTERVAL` | No | `60` | Seconds between sync runs |
 | `CLIENT_MAX_AGE_HOURS` | No | `48` | Ignore clients not seen within this window; `0` disables the filter |
 | `MANAGED_COMMENT` | No | `managed-by-unifi-sync` | Tag written to DNS record comments |
-| `LOG_LEVEL` | No | `INFO` | `INFO`: one summary line per cycle plus changes and errors. `DEBUG`: per-client skip reasons and full tracebacks |
+| `HOSTNAME_SOURCE` | No | `alias` | `alias`: use the UniFi alias, falling back to the device hostname. `hostname`: the reverse |
+| `LOG_LEVEL` | No | `INFO` | `INFO`: one summary line per cycle plus changes, conflicts and errors. `DEBUG`: per-client skip reasons and full tracebacks |
 
 ## Architecture
 

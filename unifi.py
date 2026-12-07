@@ -19,11 +19,31 @@ class ClientRecord:
     hostname: str
     ip: str
     zone: str
+    mac: str = ""
 
 
 def _sanitise_hostname(raw: str) -> str | None:
-    label = re.sub(r"[^a-z0-9-]", "-", raw.lower()).strip("-")
-    return label or None
+    # A device that reports a full domain name (e.g. "sb.server.hoban.uk")
+    # keeps only its first label ("sb").
+    first = raw.strip().split(".", 1)[0]
+    label = re.sub(r"[^a-z0-9-]", "-", first.lower()).strip("-")
+    return label[:63].rstrip("-") or None
+
+
+def _pick_hostname(client: dict) -> tuple[str | None, str]:
+    """Choose the DNS label for a client.
+
+    With HOSTNAME_SOURCE=alias (default) the alias set in UniFi wins and the
+    device-reported hostname is the fallback; with =hostname it's the reverse.
+    Returns (label or None, raw value considered).
+    """
+    alias = client.get("name") or ""
+    reported = client.get("hostname") or ""
+    order = (alias, reported) if config.HOSTNAME_SOURCE == "alias" else (reported, alias)
+    for raw in order:
+        if raw and (label := _sanitise_hostname(raw)):
+            return label, raw
+    return None, order[0] or order[1]
 
 
 class UnifiClient:
@@ -42,6 +62,8 @@ class UnifiClient:
             self._login_url = f"{config.UNIFI_HOST}/api/login"
 
         self._authenticated = False
+        # Name collisions already reported, so each is only warned about once.
+        self._warned_duplicates: set[tuple[str, ...]] = set()
 
     def _ensure_auth(self) -> None:
         if self._authenticated:
@@ -162,18 +184,17 @@ class UnifiClient:
 
         cutoff = (time.time() - config.CLIENT_MAX_AGE_HOURS * 3600) if config.CLIENT_MAX_AGE_HOURS > 0 else 0
 
-        results: list[ClientRecord] = []
+        # (zone, hostname) -> candidates as (record, is_active, last_seen)
+        candidates: dict[tuple[str, str], list[tuple[ClientRecord, bool, int]]] = {}
         for client in known:
             mac = client.get("mac", "")
 
-            hostname_raw = client.get("hostname") or client.get("name") or ""
+            hostname, hostname_raw = _pick_hostname(client)
             if not hostname_raw:
-                logger.debug("Skipping %s: no hostname", mac)
+                logger.debug("Skipping %s: no alias or hostname", mac)
                 continue
-
-            hostname = _sanitise_hostname(hostname_raw)
             if not hostname:
-                logger.debug("Skipping %s: hostname '%s' is not DNS-safe", mac, hostname_raw)
+                logger.debug("Skipping %s: name '%s' is not DNS-safe", mac, hostname_raw)
                 continue
 
             is_active = mac in active_ips
@@ -202,6 +223,32 @@ class UnifiClient:
                 logger.debug("Skipping %s (%s): network '%s' not mapped to a zone", mac, hostname, network_name)
                 continue
 
-            results.append(ClientRecord(hostname=hostname, ip=ip, zone=zone))
+            record = ClientRecord(hostname=hostname, ip=ip, zone=zone, mac=mac)
+            candidates.setdefault((zone, hostname), []).append(
+                (record, is_active, client.get("last_seen", 0) or 0)
+            )
 
-        return results
+        return [self._resolve_duplicates(zone, hostname, group) for (zone, hostname), group in candidates.items()]
+
+    def _resolve_duplicates(
+        self, zone: str, hostname: str, group: list[tuple[ClientRecord, bool, int]]
+    ) -> ClientRecord:
+        """Pick one client when several end up with the same name in a zone.
+
+        Prefers a currently connected client, then the most recently seen one,
+        and warns (once per collision) so the user can give the others an alias.
+        """
+        winner = max(group, key=lambda c: (c[1], c[2]))[0]
+        if len(group) > 1:
+            key = (zone, hostname, *sorted(c[0].mac for c in group))
+            others = ", ".join(f"{c[0].mac} ({c[0].ip})" for c in group if c[0] is not winner)
+            if key not in self._warned_duplicates:
+                self._warned_duplicates.add(key)
+                logger.warning(
+                    "Duplicate name %s.%s: %d clients share it. Using %s (%s); skipping %s. "
+                    "Give them unique aliases in UniFi to sync them all.",
+                    hostname, zone, len(group), winner.mac, winner.ip, others,
+                )
+            else:
+                logger.debug("Duplicate name %s.%s: still skipping %s", hostname, zone, others)
+        return winner

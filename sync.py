@@ -6,17 +6,26 @@ import config
 import technitium
 import unifi
 
+# Compact, aligned format for `docker logs`: no module names, fixed-width level.
 logging.basicConfig(
     level=config.LOG_LEVEL,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%S",
+    format="%(asctime)s  %(levelname)-7s  %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("sync")
+
+# (zone, hostname) clashes with manual records already reported, so each is
+# only warned about once per process rather than every cycle.
+_warned_conflicts: set[tuple[str, str]] = set()
 
 
 def _log_error(msg: str, *args: object) -> None:
     """Log an error in one line; include the traceback only at DEBUG level."""
     logger.error(msg, *args, exc_info=logger.isEnabledFor(logging.DEBUG))
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
 
 
 @dataclass
@@ -31,37 +40,36 @@ class ZoneResult:
 
     def describe(self) -> str:
         if self.read_failed:
-            return "ERROR reading zone"
-        parts = [f"{self.hosts} host{'' if self.hosts == 1 else 's'}"]
-        changes = [
-            f"{n} {label}"
-            for n, label in (
-                (self.added, "added"),
-                (self.updated, "updated"),
-                (self.deleted, "deleted"),
-                (self.conflicts, "conflicts"),
-                (self.errors, "errors"),
-            )
-            if n
-        ]
-        parts.append(", ".join(changes) if changes else "no changes")
-        return ": ".join(parts)
+            return "ERROR, couldn't read zone"
+        parts = [_plural(self.hosts, "host")]
+        if self.added:
+            parts.append(f"{self.added} added")
+        if self.updated:
+            parts.append(f"{self.updated} updated")
+        if self.deleted:
+            parts.append(f"{self.deleted} removed")
+        if self.conflicts:
+            parts.append(_plural(self.conflicts, "conflict"))
+        if self.errors:
+            parts.append(_plural(self.errors, "error"))
+        return ", ".join(parts)
 
 
-def _zone_label(zone: str) -> str:
-    """Name a zone by the UniFi network(s) that map to it, e.g. 'LAN (lan.local)'."""
+def _networks_for(zone: str) -> str:
+    """Name a zone by the UniFi network(s) that map to it, falling back to the zone."""
     networks = [net for net, z in config.NETWORK_ZONE_MAP.items() if z == zone]
     if zone == config.DEFAULT_ZONE:
-        networks.append("default")
-    return f"{'/'.join(networks)} ({zone})" if networks else zone
+        networks.append("(default)")
+    return "/".join(networks) or zone
 
 
 def _sync_zone(dns: technitium.TechnitiumClient, zone: str, want: dict[str, str]) -> ZoneResult:
     result = ZoneResult(hosts=len(want))
+    conflicts: list[str] = []
     try:
         existing = dns.get_managed_records(zone)
     except Exception as e:
-        _log_error("%s: failed to read records: %s", zone, e)
+        _log_error("Couldn't read zone %s: %s", zone, e)
         result.read_failed = True
         return result
 
@@ -80,9 +88,10 @@ def _sync_zone(dns: technitium.TechnitiumClient, zone: str, want: dict[str, str]
             continue
         if outcome == "conflict":
             result.conflicts += 1
+            conflicts.append(h)
             continue
-        note = " (no PTR: no reverse zone)" if outcome == "added-no-ptr" else ""
-        logger.info("Added %s -> %s%s", fqdn, want[h], note)
+        note = "  (no PTR: no reverse zone)" if outcome == "added-no-ptr" else ""
+        logger.info("Added     %s -> %s%s", fqdn, want[h], note)
         result.added += 1
 
     for h in sorted(to_delete):
@@ -90,10 +99,10 @@ def _sync_zone(dns: technitium.TechnitiumClient, zone: str, want: dict[str, str]
         try:
             dns.delete_record(h, zone, existing[h])
         except Exception as e:
-            _log_error("Failed to delete %s -> %s: %s", fqdn, existing[h], e)
+            _log_error("Failed to remove %s -> %s: %s", fqdn, existing[h], e)
             result.errors += 1
             continue
-        logger.info("Deleted %s (was %s)", fqdn, existing[h])
+        logger.info("Removed   %s  (was %s)", fqdn, existing[h])
         result.deleted += 1
 
     for h in sorted(to_update):
@@ -107,9 +116,22 @@ def _sync_zone(dns: technitium.TechnitiumClient, zone: str, want: dict[str, str]
             continue
         if outcome == "conflict":
             result.conflicts += 1
+            conflicts.append(h)
             continue
-        logger.info("Updated %s: %s -> %s", fqdn, existing[h], want[h])
+        logger.info("Updated   %s  %s -> %s", fqdn, existing[h], want[h])
         result.updated += 1
+
+    new_conflicts = sorted(h for h in conflicts if (zone, h) not in _warned_conflicts)
+    if new_conflicts:
+        _warned_conflicts.update((zone, h) for h in new_conflicts)
+        names = ", ".join(new_conflicts)
+        if len(new_conflicts) == 1:
+            logger.warning("Conflict  %s: %s already has a manual record, leaving it alone", zone, names)
+        else:
+            logger.warning(
+                "Conflict  %s: %d names already have manual records, leaving them alone: %s",
+                zone, len(new_conflicts), names,
+            )
 
     return result
 
@@ -130,29 +152,29 @@ def sync_once(unifi_client: unifi.UnifiClient, dns: technitium.TechnitiumClient)
 
     results = {zone: _sync_zone(dns, zone, desired.get(zone, {})) for zone in sorted(zones_to_check)}
 
-    # One summary line per cycle, covering every network/zone.
-    summary = "; ".join(f"{_zone_label(z)} {r.describe()}" for z, r in results.items())
-    had_errors = any(r.errors or r.read_failed for r in results.values())
+    # One summary line per cycle, e.g.
+    #   Sync OK (0.3s) | tilehouse-iot: 26 hosts, 6 added | tilehouse-lan: 11 hosts
+    errors = sum(r.errors + r.read_failed for r in results.values())
+    status = f"Sync finished with {_plural(errors, 'error')}" if errors else "Sync OK"
+    summary = " | ".join(f"{_networks_for(z)}: {r.describe()}" for z, r in results.items())
     logger.log(
-        logging.WARNING if had_errors else logging.INFO,
-        "Sync done in %.1fs: %s",
+        logging.WARNING if errors else logging.INFO,
+        "%s (%.1fs) | %s",
+        status,
         time.monotonic() - started,
         summary,
     )
 
 
 def main() -> None:
+    zones = sorted(set(config.NETWORK_ZONE_MAP.values()) | ({config.DEFAULT_ZONE} - {""}))
+    logger.info("Starting unifi-technitium-sync: every %ds, names from UniFi %s", config.SYNC_INTERVAL,
+                "alias (hostname as fallback)" if config.HOSTNAME_SOURCE == "alias" else "device hostname (alias as fallback)")
+    for zone in zones:
+        logger.info("  %-20s -> %s", _networks_for(zone), zone)
     if not config.UNIFI_VERIFY_SSL:
-        logger.warning(
-            "UNIFI_VERIFY_SSL is disabled — TLS certificates will not be verified. "
-            "Set UNIFI_VERIFY_SSL=true if your controller has a valid certificate."
-        )
+        logger.warning("UNIFI_VERIFY_SSL is off, so the UniFi TLS certificate isn't checked")
 
-    logger.info(
-        "Starting unifi-technitium-sync (interval=%ds, zones=%s)",
-        config.SYNC_INTERVAL,
-        ", ".join(_zone_label(z) for z in sorted(set(config.NETWORK_ZONE_MAP.values()))),
-    )
     unifi_client = unifi.UnifiClient()
     dns = technitium.TechnitiumClient()
 
@@ -160,7 +182,7 @@ def main() -> None:
         try:
             sync_once(unifi_client, dns)
         except Exception as e:
-            _log_error("Sync cycle failed: %s", e)
+            _log_error("Sync failed: %s", e)
         time.sleep(config.SYNC_INTERVAL)
 
 
